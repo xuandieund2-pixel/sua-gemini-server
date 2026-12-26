@@ -89,8 +89,8 @@ class OpusStreamDecoder:
             return b""
 
 
-def split_tts_chunks(text: str, max_len: int = 160):
-    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+def split_tts_chunks(text: str, max_len: int = 75):
+    parts = re.split(r"(?<=[.!?,;])\s+", text.strip())
     chunks = []
     for p in parts:
         p = p.strip()
@@ -98,7 +98,7 @@ def split_tts_chunks(text: str, max_len: int = 160):
             continue
         while len(p) > max_len:
             cut = p.rfind(" ", 0, max_len)
-            if cut < 40:
+            if cut < 25:
                 cut = max_len
             chunks.append(p[:cut].strip())
             p = p[cut:].strip()
@@ -147,7 +147,18 @@ async def tts_to_opus_frames(text: str, voice: str = TTS_VOICE, sample_rate: int
 
     def _encode_sync(mp3_data: bytes):
         container = av.open(io.BytesIO(mp3_data), format="mp3")
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+        st = container.streams.audio[0]
+        # Speed up Google TTS slightly (1.18x, zero pitch change) so Sữa sounds lively and natural
+        graph = av.filter.Graph()
+        abuf = graph.add_abuffer(template=st)
+        atempo = graph.add("atempo", "1.18")
+        aformat = graph.add("aformat", f"sample_fmts=s16:sample_rates={sample_rate}:channel_layouts=mono")
+        asink = graph.add("abuffersink")
+        abuf.link_to(atempo)
+        atempo.link_to(aformat)
+        aformat.link_to(asink)
+        graph.configure()
+
         enc = av.CodecContext.create("libopus", "w")
         enc.sample_rate = sample_rate
         enc.layout = "mono"
@@ -160,8 +171,12 @@ async def tts_to_opus_frames(text: str, voice: str = TTS_VOICE, sample_rate: int
         pcm_buf = bytearray()
         opus_packets = []
 
-        for frame in container.decode(audio=0):
-            for rf in resampler.resample(frame):
+        def _drain_sink():
+            while True:
+                try:
+                    rf = asink.pull()
+                except Exception:
+                    break
                 pcm_buf.extend(bytes(rf.planes[0]))
                 while len(pcm_buf) >= samples_per_frame * 2:
                     chunk_bytes = bytes(pcm_buf[: samples_per_frame * 2])
@@ -171,6 +186,12 @@ async def tts_to_opus_frames(text: str, voice: str = TTS_VOICE, sample_rate: int
                     af.planes[0].update(chunk_bytes)
                     for pkt in enc.encode(af):
                         opus_packets.append(bytes(pkt))
+
+        for frame in container.decode(audio=0):
+            abuf.push(frame)
+            _drain_sink()
+        abuf.push(None)
+        _drain_sink()
 
         if pcm_buf:
             pad_len = samples_per_frame * 2 - len(pcm_buf)
@@ -300,14 +321,14 @@ async def handle_ws(request: web.Request):
             emo, clean_text = parse_emotion(raw_reply)
             log.info("[%s] Sữa (%s): %s", session_id, emo, clean_text)
 
-            sentences = split_tts_chunks(clean_text, 120)
+            sentences = split_tts_chunks(clean_text, 75)
             await send_json_safe({"type": "llm", "emotion": emo, "text": sentences[0]})
             await send_json_safe({"type": "tts", "state": "start"})
 
-            # Pipeline TTS: pre-fetch next sentence while streaming current sentence so speech is seamless
+            # Pipeline TTS: pre-fetch next phrase while streaming current phrase so speech is seamless
             next_task = asyncio.create_task(tts_to_opus_frames(sentences[0], TTS_VOICE, 24000, 60))
             loop = asyncio.get_running_loop()
-            prebuffer = 10
+            prebuffer = 18
 
             for s_idx, sent in enumerate(sentences):
                 if abort_event.is_set() or ws.closed:
@@ -325,7 +346,7 @@ async def handle_ws(request: web.Request):
                         break
                     await ws.send_bytes(pkt)
                     if idx >= prebuffer:
-                        target = t_start + (idx - prebuffer + 1) * 0.058
+                        target = t_start + (idx - prebuffer + 1) * 0.050
                         delay = target - loop.time()
                         if delay > 0:
                             await asyncio.sleep(delay)
