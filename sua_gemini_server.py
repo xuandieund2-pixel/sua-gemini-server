@@ -153,6 +153,7 @@ async def tts_to_opus_frames(text: str, voice: str = TTS_VOICE, sample_rate: int
         enc.layout = "mono"
         enc.format = "s16"
         enc.bit_rate = 24000
+        enc.options = {"frame_duration": str(frame_ms)}
         enc.open()
 
         samples_per_frame = sample_rate * frame_ms // 1000  # 1440 samples for 60ms @ 24kHz
