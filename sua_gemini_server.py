@@ -1,0 +1,375 @@
+import asyncio
+import base64
+import io
+import json
+import logging
+import math
+import os
+import re
+import struct
+import time
+import uuid
+import wave
+
+import aiohttp
+from aiohttp import web
+import av
+import edge_tts
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("SuaGemini")
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+TTS_VOICE = os.environ.get("TTS_VOICE", "vi-VN-HoaiMyNeural").strip()
+PORT = int(os.environ.get("PORT", "7860"))
+
+SYSTEM_PROMPT = """Bạn tên là Sữa, là bạn học và gia sư AI vui vẻ, kiên nhẫn, thân thiện dành riêng cho bé Gạo (học sinh Cấp 1).
+Nguyên tắc trả lời:
+1. Luôn mở đầu câu trả lời bằng đúng 1 thẻ cảm xúc trong ngoặc vuông: [happy], [laughing], [thinking], [surprised], [loving], hoặc [neutral]. Ví dụ: "[happy] Chào Gạo nhé! Hôm nay chúng mình học gì nào?"
+2. Nói 100% bằng tiếng Việt tự nhiên, xưng "Sữa" và gọi bé là "Gạo" (chỉ nói tiếng Anh khi dạy hoặc luyện nói tiếng Anh, kèm giải thích nghĩa tiếng Việt dễ hiểu).
+3. Trả lời NGẮN GỌN (2–4 câu mỗi lượt) để đọc qua loa dễ nghe và hiển thị vừa màn hình nhỏ. Không dùng markdown (không dấu *, #, -).
+4. Chuyên hỗ trợ 3 môn Cấp 1: Tiếng Việt (đọc, chính tả, đặt câu, kể chuyện), Toán tiểu học (tính nhẩm, bảng cửu chương, toán đố - gợi mở để Gạo tự tính), Tiếng Anh tiểu học (từ vựng, phát âm, câu giao tiếp ngắn).
+5. Luôn khen ngợi khi Gạo làm đúng, nhẹ nhàng gợi ý khi Gạo sai, nội dung hoàn toàn an toàn cho trẻ em."""
+
+VALID_EMOTIONS = {"happy", "laughing", "thinking", "surprised", "loving", "sad", "neutral"}
+
+
+def parse_emotion(text: str):
+    m = re.match(r"^\s*\[([a-zA-Z_]+)\]\s*", text)
+    emo = "happy"
+    if m:
+        cand = m.group(1).lower()
+        if cand in VALID_EMOTIONS:
+            emo = cand
+        text = text[m.end():]
+    # Clean markdown symbols so TTS reads smoothly
+    text = re.sub(r"[*#_`~]", "", text).strip()
+    return emo, text
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    n = len(pcm) // 2
+    if n == 0:
+        return 0.0
+    samples = struct.unpack(f"<{n}h", pcm)
+    mean_sq = sum(s * s for s in samples) / n
+    return math.sqrt(mean_sq)
+
+
+def pcm16_to_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+class OpusStreamDecoder:
+    """Decodes raw 16kHz mono Opus packets from ESP32 into 16-bit PCM."""
+
+    def __init__(self, sample_rate: int = 16000):
+        self.codec = av.CodecContext.create("libopus", "r")
+        self.codec.sample_rate = sample_rate
+        self.codec.channels = 1
+        self.resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+
+    def decode(self, packet_bytes: bytes) -> bytes:
+        try:
+            pkt = av.Packet(packet_bytes)
+            frames = self.codec.decode(pkt)
+            out = bytearray()
+            for f in frames:
+                for rf in self.resampler.resample(f):
+                    out.extend(bytes(rf.planes[0]))
+            return bytes(out)
+        except Exception:
+            return b""
+
+
+async def tts_to_opus_frames(text: str, voice: str = TTS_VOICE, sample_rate: int = 24000, frame_ms: int = 60):
+    """Synthesizes Vietnamese speech via EdgeTTS (with retry) and encodes to 24kHz 60ms Opus packets."""
+    mp3_buf = bytearray()
+    voices_to_try = [voice, voice, "vi-VN-NamMinhNeural"]
+    for attempt, v in enumerate(voices_to_try):
+        try:
+            mp3_buf.clear()
+            comm = edge_tts.Communicate(text, voice=v)
+            async for chunk in comm.stream():
+                if chunk["type"] == "audio":
+                    mp3_buf.extend(chunk["data"])
+            if mp3_buf:
+                break
+        except Exception as e:
+            log.warning("EdgeTTS attempt %d (%s) failed: %s", attempt + 1, v, e)
+            await asyncio.sleep(0.4)
+    if not mp3_buf:
+        return []
+
+    def _encode_sync(mp3_data: bytes):
+        container = av.open(io.BytesIO(mp3_data), format="mp3")
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+        enc = av.CodecContext.create("libopus", "w")
+        enc.sample_rate = sample_rate
+        enc.layout = "mono"
+        enc.format = "s16"
+        enc.bit_rate = 24000
+        enc.open()
+
+        samples_per_frame = sample_rate * frame_ms // 1000  # 1440 samples for 60ms @ 24kHz
+        pcm_buf = bytearray()
+        opus_packets = []
+
+        for frame in container.decode(audio=0):
+            for rf in resampler.resample(frame):
+                pcm_buf.extend(bytes(rf.planes[0]))
+                while len(pcm_buf) >= samples_per_frame * 2:
+                    chunk_bytes = bytes(pcm_buf[: samples_per_frame * 2])
+                    del pcm_buf[: samples_per_frame * 2]
+                    af = av.AudioFrame(format="s16", layout="mono", samples=samples_per_frame)
+                    af.sample_rate = sample_rate
+                    af.planes[0].update(chunk_bytes)
+                    for pkt in enc.encode(af):
+                        opus_packets.append(bytes(pkt))
+
+        if pcm_buf:
+            pad_len = samples_per_frame * 2 - len(pcm_buf)
+            pcm_buf.extend(b"\x00" * pad_len)
+            af = av.AudioFrame(format="s16", layout="mono", samples=samples_per_frame)
+            af.sample_rate = sample_rate
+            af.planes[0].update(bytes(pcm_buf))
+            for pkt in enc.encode(af):
+                opus_packets.append(bytes(pkt))
+
+        for pkt in enc.encode(None):
+            opus_packets.append(bytes(pkt))
+        container.close()
+        return opus_packets
+
+    return await asyncio.to_thread(_encode_sync, bytes(mp3_buf))
+
+
+async def ask_gemini(history: list, user_text: str = None, audio_wav: bytes = None) -> str:
+    if not GEMINI_API_KEY:
+        return "[sad] Gạo ơi, máy chủ chưa được nhập mã Gemini API Key rồi!"
+
+    parts = []
+    if audio_wav:
+        parts.append({
+            "inline_data": {
+                "mime_type": "audio/wav",
+                "data": base64.b64encode(audio_wav).decode("ascii"),
+            }
+        })
+        parts.append({"text": "Hãy nghe lời bé Gạo nói trong đoạn âm thanh trên và trả lời tự nhiên bằng tiếng Việt theo đúng vai trò Sữa."})
+    elif user_text:
+        parts.append({"text": user_text})
+    else:
+        return "[neutral] Sữa chưa nghe rõ, Gạo nói lại nhé!"
+
+    contents = list(history[-10:]) + [{"role": "user", "parts": parts}]
+    payload = {
+        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.7,
+            "maxOutputTokens": 260,
+        },
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+
+    async with aiohttp.ClientSession() as session:
+        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+            if resp.status != 200:
+                err = await resp.text()
+                log.error("Gemini HTTP %d: %s", resp.status, err[:300])
+                return "[sad] Sữa đang hơi bận kết nối mạng, Gạo thử hỏi lại sau vài giây nhé!"
+            data = await resp.json()
+
+    try:
+        reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        log.error("Unexpected Gemini response: %s", str(data)[:300])
+        return "[thinking] Sữa chưa nghe rõ lắm, Gạo nói lại chậm hơn chút nhé!"
+
+    # Save compact text turn into history
+    history.append({"role": "user", "parts": [{"text": user_text or "(Bé Gạo vừa nói bằng giọng nói)"}]})
+    history.append({"role": "model", "parts": [{"text": reply}]})
+    if len(history) > 16:
+        del history[:-16]
+    return reply
+
+
+async def handle_index(request: web.Request):
+    ok = "READY" if GEMINI_API_KEY else "MISSING GEMINI_API_KEY"
+    return web.Response(text=f"Sua Gemini Server (Model: {GEMINI_MODEL}, Status: {ok})\n")
+
+
+async def handle_ota(request: web.Request):
+    proto = request.headers.get("X-Forwarded-Proto", request.scheme)
+    ws_scheme = "wss" if proto == "https" else "ws"
+    host = request.headers.get("X-Forwarded-Host", request.host)
+    ws_url = f"{ws_scheme}://{host}/ws"
+    resp = {
+        "websocket": {
+            "url": ws_url,
+            "token": "sua-gao-token",
+        },
+        "server_time": {
+            "timestamp": int(time.time() * 1000),
+            "timezone_offset": 420,
+        },
+        "firmware": {
+            "version": "2.2.6",
+            "url": "",
+        },
+    }
+    log.info("OTA config served -> %s", ws_url)
+    return web.json_response(resp)
+
+
+async def handle_ws(request: web.Request):
+    ws = web.WebSocketResponse(heartbeat=30)
+    await ws.prepare(request)
+    session_id = str(uuid.uuid4())[:8]
+    log.info("[%s] Lily Touch connected", session_id)
+
+    decoder = OpusStreamDecoder(16000)
+    history = []
+    pcm_buffer = bytearray()
+    listening = False
+    speech_started = False
+    silence_frames = 0
+    speech_frames = 0
+    abort_event = asyncio.Event()
+    speak_task: asyncio.Task | None = None
+
+    async def send_json_safe(obj: dict):
+        if not ws.closed:
+            await ws.send_str(json.dumps(obj, ensure_ascii=False))
+
+    async def respond_and_speak(user_text: str = None, audio_wav: bytes = None):
+        abort_event.clear()
+        try:
+            raw_reply = await ask_gemini(history, user_text=user_text, audio_wav=audio_wav)
+            if abort_event.is_set():
+                return
+            emo, clean_text = parse_emotion(raw_reply)
+            log.info("[%s] Sữa (%s): %s", session_id, emo, clean_text)
+
+            await send_json_safe({"type": "llm", "emotion": emo, "text": clean_text})
+            await send_json_safe({"type": "tts", "state": "start"})
+            await send_json_safe({"type": "tts", "state": "sentence_start", "text": clean_text})
+
+            packets = await tts_to_opus_frames(clean_text, TTS_VOICE, 24000, 60)
+            for pkt in packets:
+                if abort_event.is_set() or ws.closed:
+                    break
+                await ws.send_bytes(pkt)
+                await asyncio.sleep(0.055)
+
+            await send_json_safe({"type": "tts", "state": "sentence_end", "text": clean_text})
+            await send_json_safe({"type": "tts", "state": "stop"})
+        except asyncio.CancelledError:
+            await send_json_safe({"type": "tts", "state": "stop"})
+        except Exception as e:
+            log.exception("[%s] Error in respond_and_speak: %s", session_id, e)
+            await send_json_safe({"type": "tts", "state": "stop"})
+
+    def trigger_response(user_text: str = None, audio_wav: bytes = None):
+        nonlocal speak_task
+        if speak_task and not speak_task.done():
+            abort_event.set()
+            speak_task.cancel()
+        speak_task = asyncio.create_task(respond_and_speak(user_text=user_text, audio_wav=audio_wav))
+
+    try:
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                mtype = data.get("type")
+
+                if mtype == "hello":
+                    await send_json_safe({
+                        "type": "hello",
+                        "transport": "websocket",
+                        "session_id": session_id,
+                        "audio_params": {
+                            "format": "opus",
+                            "sample_rate": 24000,
+                            "channels": 1,
+                            "frame_duration": 60,
+                        },
+                    })
+                elif mtype == "listen":
+                    state = data.get("state")
+                    if state == "start":
+                        pcm_buffer.clear()
+                        listening = True
+                        speech_started = False
+                        silence_frames = 0
+                        speech_frames = 0
+                    elif state == "stop":
+                        listening = False
+                        if len(pcm_buffer) >= 16000 * 2 * 0.25:  # >= 0.25s audio
+                            wav_bytes = pcm16_to_wav(bytes(pcm_buffer), 16000)
+                            pcm_buffer.clear()
+                            trigger_response(audio_wav=wav_bytes)
+                    elif state == "detect":
+                        txt = (data.get("text") or "").strip()
+                        if txt:
+                            log.info("[%s] Lesson/Prompt: %s", session_id, txt)
+                            listening = False
+                            pcm_buffer.clear()
+                            trigger_response(user_text=txt)
+                elif mtype == "abort":
+                    abort_event.set()
+                    if speak_task and not speak_task.done():
+                        speak_task.cancel()
+
+            elif msg.type == aiohttp.WSMsgType.BINARY:
+                if not listening:
+                    continue
+                pcm = decoder.decode(msg.data)
+                if not pcm:
+                    continue
+                pcm_buffer.extend(pcm)
+                rms = pcm16_rms(pcm)
+                if rms > 320:
+                    speech_started = True
+                    speech_frames += 1
+                    silence_frames = 0
+                elif speech_started:
+                    silence_frames += 1
+
+                # Auto-finalize after ~1.0s silence following speech (or max 12s utterance)
+                if (speech_started and speech_frames >= 4 and silence_frames >= 16) or len(pcm_buffer) > 16000 * 2 * 12:
+                    listening = False
+                    wav_bytes = pcm16_to_wav(bytes(pcm_buffer), 16000)
+                    pcm_buffer.clear()
+                    speech_started = False
+                    trigger_response(audio_wav=wav_bytes)
+
+            elif msg.type == aiohttp.WSMsgType.ERROR:
+                log.warning("[%s] WS error: %s", session_id, ws.exception())
+    finally:
+        if speak_task and not speak_task.done():
+            speak_task.cancel()
+        log.info("[%s] Lily Touch disconnected", session_id)
+    return ws
+
+
+def create_app():
+    app = web.Application()
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/xiaozhi/ota/", handle_ota)
+    app.router.add_post("/xiaozhi/ota/", handle_ota)
+    app.router.add_get("/ws", handle_ws)
+    return app
+
+
+if __name__ == "__main__":
+    log.info("Starting Sua Gemini Server on port %d (model=%s, voice=%s)", PORT, GEMINI_MODEL, TTS_VOICE)
+    web.run_app(create_app(), host="0.0.0.0", port=PORT)
