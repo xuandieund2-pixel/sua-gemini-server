@@ -280,6 +280,8 @@ async def handle_ws(request: web.Request):
     speech_started = False
     silence_frames = 0
     speech_frames = 0
+    total_frames = 0
+    noise_floor = 120.0
     abort_event = asyncio.Event()
     speak_task: asyncio.Task | None = None
 
@@ -301,11 +303,19 @@ async def handle_ws(request: web.Request):
             await send_json_safe({"type": "tts", "state": "sentence_start", "text": clean_text})
 
             packets = await tts_to_opus_frames(clean_text, TTS_VOICE, 24000, 60)
-            for pkt in packets:
+            # Pre-buffer first 10 frames (~600ms) immediately so ESP32 audio buffer never underruns
+            loop = asyncio.get_running_loop()
+            t_start = loop.time()
+            prebuffer = 10
+            for idx, pkt in enumerate(packets):
                 if abort_event.is_set() or ws.closed:
                     break
                 await ws.send_bytes(pkt)
-                await asyncio.sleep(0.055)
+                if idx >= prebuffer:
+                    target = t_start + (idx - prebuffer + 1) * 0.058
+                    delay = target - loop.time()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
 
             await send_json_safe({"type": "tts", "state": "sentence_end", "text": clean_text})
             await send_json_safe({"type": "tts", "state": "stop"})
@@ -348,6 +358,8 @@ async def handle_ws(request: web.Request):
                         speech_started = False
                         silence_frames = 0
                         speech_frames = 0
+                        total_frames = 0
+                        noise_floor = 120.0
                     elif state == "stop":
                         listening = False
                         if len(pcm_buffer) >= 16000 * 2 * 0.25:  # >= 0.25s audio
@@ -373,16 +385,27 @@ async def handle_ws(request: web.Request):
                 if not pcm:
                     continue
                 pcm_buffer.extend(pcm)
+                total_frames += 1
                 rms = pcm16_rms(pcm)
-                if rms > 320:
+                # Calibrate adaptive noise floor on first 4 frames (~240ms)
+                if total_frames <= 4:
+                    noise_floor = max(80.0, min(noise_floor, rms) if total_frames > 1 else rms)
+                elif not speech_started:
+                    noise_floor = 0.9 * noise_floor + 0.1 * min(rms, noise_floor * 1.5)
+
+                thresh = max(160.0, noise_floor * 2.0)
+                if rms > thresh:
                     speech_started = True
                     speech_frames += 1
                     silence_frames = 0
                 elif speech_started:
                     silence_frames += 1
 
-                # Auto-finalize after ~1.0s silence following speech (or max 12s utterance)
-                if (speech_started and speech_frames >= 4 and silence_frames >= 16) or len(pcm_buffer) > 16000 * 2 * 12:
+                # Fast end-of-speech: ~0.65s silence after speech, or 8s max, or 4.5s if soft voice never crossed high thresh
+                if (speech_started and speech_frames >= 3 and silence_frames >= 11) \
+                        or len(pcm_buffer) > 16000 * 2 * 8 \
+                        or (not speech_started and total_frames >= 75 and len(pcm_buffer) > 16000 * 2 * 1):
+                    log.info("[%s] Speech finalized: frames=%d speech=%d noise=%.0f", session_id, total_frames, speech_frames, noise_floor)
                     listening = False
                     wav_bytes = pcm16_to_wav(bytes(pcm_buffer), 16000)
                     pcm_buffer.clear()
