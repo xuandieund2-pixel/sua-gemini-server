@@ -73,7 +73,7 @@ class OpusStreamDecoder:
     def __init__(self, sample_rate: int = 16000):
         self.codec = av.CodecContext.create("libopus", "r")
         self.codec.sample_rate = sample_rate
-        self.codec.channels = 1
+        self.codec.layout = "mono"
         self.resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
 
     def decode(self, packet_bytes: bytes) -> bytes:
