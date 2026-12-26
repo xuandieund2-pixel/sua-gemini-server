@@ -89,22 +89,59 @@ class OpusStreamDecoder:
             return b""
 
 
+def split_tts_chunks(text: str, max_len: int = 160):
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    chunks = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        while len(p) > max_len:
+            cut = p.rfind(" ", 0, max_len)
+            if cut < 40:
+                cut = max_len
+            chunks.append(p[:cut].strip())
+            p = p[cut:].strip()
+        if p:
+            chunks.append(p)
+    return chunks or [text[:max_len]]
+
+
+async def fetch_gtts_mp3(text: str) -> bytes:
+    chunks = split_tts_chunks(text, 160)
+    url = "https://translate.google.com/translate_tts"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    out = bytearray()
+    async with aiohttp.ClientSession() as session:
+        for ch in chunks:
+            params = {"ie": "UTF-8", "client": "tw-ob", "tl": "vi", "q": ch}
+            async with session.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as r:
+                if r.status == 200:
+                    out.extend(await r.read())
+    return bytes(out)
+
+
 async def tts_to_opus_frames(text: str, voice: str = TTS_VOICE, sample_rate: int = 24000, frame_ms: int = 60):
-    """Synthesizes Vietnamese speech via EdgeTTS (with retry) and encodes to 24kHz 60ms Opus packets."""
+    """Synthesizes Vietnamese speech via fast Google TTS (reliable on cloud IPs) and encodes to 24kHz 60ms Opus."""
     mp3_buf = bytearray()
-    voices_to_try = [voice, voice, "vi-VN-NamMinhNeural"]
-    for attempt, v in enumerate(voices_to_try):
+    try:
+        mp3_data = await fetch_gtts_mp3(text)
+        if mp3_data:
+            mp3_buf.extend(mp3_data)
+    except Exception as e:
+        log.warning("Google TTS failed: %s", e)
+
+    if not mp3_buf:
         try:
-            mp3_buf.clear()
-            comm = edge_tts.Communicate(text, voice=v)
-            async for chunk in comm.stream():
-                if chunk["type"] == "audio":
-                    mp3_buf.extend(chunk["data"])
-            if mp3_buf:
-                break
+            comm = edge_tts.Communicate(text, voice=voice)
+            async def _run_edge():
+                async for chunk in comm.stream():
+                    if chunk["type"] == "audio":
+                        mp3_buf.extend(chunk["data"])
+            await asyncio.wait_for(_run_edge(), timeout=6.0)
         except Exception as e:
-            log.warning("EdgeTTS attempt %d (%s) failed: %s", attempt + 1, v, e)
-            await asyncio.sleep(0.4)
+            log.warning("EdgeTTS fallback failed: %s", e)
+
     if not mp3_buf:
         return []
 
