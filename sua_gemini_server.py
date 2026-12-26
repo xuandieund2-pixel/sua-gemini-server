@@ -290,6 +290,7 @@ async def handle_ws(request: web.Request):
             await ws.send_str(json.dumps(obj, ensure_ascii=False))
 
     async def respond_and_speak(user_text: str = None, audio_wav: bytes = None):
+        nonlocal listening, speech_started, silence_frames, speech_frames, total_frames
         abort_event.clear()
         try:
             raw_reply = await ask_gemini(history, user_text=user_text, audio_wav=audio_wav)
@@ -298,27 +299,46 @@ async def handle_ws(request: web.Request):
             emo, clean_text = parse_emotion(raw_reply)
             log.info("[%s] Sữa (%s): %s", session_id, emo, clean_text)
 
-            await send_json_safe({"type": "llm", "emotion": emo, "text": clean_text})
+            sentences = split_tts_chunks(clean_text, 120)
+            await send_json_safe({"type": "llm", "emotion": emo, "text": sentences[0]})
             await send_json_safe({"type": "tts", "state": "start"})
-            await send_json_safe({"type": "tts", "state": "sentence_start", "text": clean_text})
 
-            packets = await tts_to_opus_frames(clean_text, TTS_VOICE, 24000, 60)
-            # Pre-buffer first 10 frames (~600ms) immediately so ESP32 audio buffer never underruns
+            # Pipeline TTS: pre-fetch next sentence while streaming current sentence so speech is seamless
+            next_task = asyncio.create_task(tts_to_opus_frames(sentences[0], TTS_VOICE, 24000, 60))
             loop = asyncio.get_running_loop()
-            t_start = loop.time()
             prebuffer = 10
-            for idx, pkt in enumerate(packets):
+
+            for s_idx, sent in enumerate(sentences):
                 if abort_event.is_set() or ws.closed:
                     break
-                await ws.send_bytes(pkt)
-                if idx >= prebuffer:
-                    target = t_start + (idx - prebuffer + 1) * 0.058
-                    delay = target - loop.time()
-                    if delay > 0:
-                        await asyncio.sleep(delay)
+                packets = await next_task
+                if s_idx + 1 < len(sentences) and not abort_event.is_set():
+                    next_task = asyncio.create_task(tts_to_opus_frames(sentences[s_idx + 1], TTS_VOICE, 24000, 60))
+                if abort_event.is_set() or ws.closed:
+                    break
 
-            await send_json_safe({"type": "tts", "state": "sentence_end", "text": clean_text})
+                await send_json_safe({"type": "tts", "state": "sentence_start", "text": sent})
+                t_start = loop.time()
+                for idx, pkt in enumerate(packets):
+                    if abort_event.is_set() or ws.closed:
+                        break
+                    await ws.send_bytes(pkt)
+                    if idx >= prebuffer:
+                        target = t_start + (idx - prebuffer + 1) * 0.058
+                        delay = target - loop.time()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                await send_json_safe({"type": "tts", "state": "sentence_end", "text": sent})
+
             await send_json_safe({"type": "tts", "state": "stop"})
+            # Re-arm listener immediately for seamless continuous back-and-forth conversation
+            if not abort_event.is_set() and not ws.closed:
+                pcm_buffer.clear()
+                listening = True
+                speech_started = False
+                silence_frames = 0
+                speech_frames = 0
+                total_frames = 0
         except asyncio.CancelledError:
             await send_json_safe({"type": "tts", "state": "stop"})
         except Exception as e:
